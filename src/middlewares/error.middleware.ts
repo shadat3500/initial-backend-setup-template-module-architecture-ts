@@ -1,0 +1,108 @@
+import { ErrorRequestHandler } from 'express';
+import handleDuplicateError from '../errors/handleDuplicateError';
+import handleValidationError from '../errors/handleValidationError';
+import handleZodError from '../errors/handleZodError';
+import { config } from '../config';
+import multer from 'multer';
+import ApiError from '../errors/ApiError';
+import { IErrorMessage } from '../types/common.types';
+import { errorLogger } from './logger.middleware';
+
+const globalErrorHandler: ErrorRequestHandler = (error, req, res, next) => {
+  let code = 500;
+  let message = 'Something went wrong';
+  let errorMessages: IErrorMessage[] = [];
+
+  // Handle specific error types
+  if (error.name === 'ZodError') {
+    const simplifiedError = handleZodError(error);
+    code = simplifiedError.code;
+    errorMessages = simplifiedError.errorMessages;
+  } else if (error.name === 'ValidationError') {
+    const simplifiedError = handleValidationError(error);
+    code = simplifiedError.code;
+    errorMessages = simplifiedError.errorMessages;
+  } else if (
+    error.name === 'DuplicateError' ||
+    (error.name === 'MongoServerError' && error.code === 11000)
+  ) {
+    const simplifiedError = handleDuplicateError(error);
+    code = simplifiedError.code;
+    errorMessages = simplifiedError.errorMessages;
+  } else if (error.name === 'MongoServerError') {
+    if (error.code === 121) {
+      code = 400;
+      message = 'Document validation failed';
+      errorMessages = [{ path: '', message }];
+    } else {
+      code = 500;
+      message = 'Database error';
+      errorMessages = [{ path: '', message: error.message || message }];
+    }
+  } else if (error instanceof multer.MulterError) {
+    code = 400;
+    message =
+      error.code === 'LIMIT_FILE_SIZE'
+        ? 'File size limit exceeded'
+        : 'File upload error';
+    errorMessages = [{ path: 'file', message }];
+  } else if (error instanceof SyntaxError && error.message.includes('JSON')) {
+    code = 400;
+    message = 'Invalid JSON format';
+    errorMessages = [{ path: 'body', message }];
+  } else if (
+    error.name === 'MongoNetworkError' ||
+    error.message.includes('ECONNREFUSED')
+  ) {
+    code = 503;
+    message = 'Database connection failed';
+    errorMessages = [{ path: '', message }];
+  } else if (
+    error.message.includes('timeout') ||
+    error.name === 'TimeoutError'
+  ) {
+    code = 504;
+    message = 'Request timed out';
+    errorMessages = [{ path: '', message }];
+  } else if (error instanceof ApiError) {
+    code = error.code;
+    message = error.message || 'Something went wrong';
+    errorMessages = [
+      {
+        path: error.name === 'NotFoundError' ? 'userId' : '',
+        message: error.message,
+      },
+    ];
+  } else if (error instanceof Error) {
+    message = error.message || 'Internal Server Error';
+    errorMessages = [{ path: '', message: error.message }];
+  } else {
+    errorLogger.error('Unknown error type:', error);
+    message = 'Internal Server Error';
+    errorMessages = [{ path: '', message }];
+  }
+
+  // Format message
+  message =
+    errorMessages.length > 0
+      ? errorMessages.map(err => err.message).join(', ')
+      : message;
+
+  config.environment === 'development'
+    ? console.log('🚨 globalErrorHandler ~~', {
+        code,
+        message,
+      })
+    : errorLogger.error('🚨 globalErrorHandler ~~', {
+        code,
+        message,
+      });
+  // Send response
+  res.status(code).json({
+    code,
+    message,
+    error: errorMessages.length > 0 ? errorMessages : undefined,
+  });
+};
+
+export default globalErrorHandler;
